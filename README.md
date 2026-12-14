@@ -21,7 +21,7 @@
 
 
 <p align="center">
-  <img src="fig/e2d_advantage.png" alt="E2D Advantage Overview" style="max-width:550px; width:100%; height:auto;" />
+  <img src="fig/e2d_advantage.png" alt="E2D Advantage Overview" width="700" />
 </p>
 
 
