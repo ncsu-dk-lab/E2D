@@ -7,8 +7,6 @@ import torch
 import torch.nn.parallel
 import torch.backends.cudnn as cudnn
 import torch.distributed as dist
-import torch.optim
-import torch.nn as nn
 import torch.multiprocessing as mp
 import torch.utils.data
 import torch.utils.data.distributed
@@ -27,17 +25,9 @@ parser.add_argument('-j', '--workers', default=4, type=int, metavar='N',
                     help='number of data loading workers (default: 4)')
 parser.add_argument('-b', '--batch-size', default=4, type=int,
                     metavar='N',
-                    help='mini-batch size (default: 256), this is the total '
-                         'batch size of all GPUs on the current node when '
-                         'using Data Parallel or Distributed Data Parallel')
+                    help='mini-batch size, must match the batch size of student training')
 parser.add_argument('--world-size', default=-1, type=int,
                     help='number of nodes for distributed training')
-parser.add_argument('--temperature', default=20, type=float,
-                    help='the temperature of FKD')
-parser.add_argument('--class-number', default=1000, type=int,
-                    help='the number of class used for post-training')
-parser.add_argument('--shuffle-patch', default=False, action='store_true',
-                    help='if use shuffle-patch')
 parser.add_argument('--rank', default=-1, type=int,
                     help='node rank for distributed training')
 parser.add_argument('--dist-url', default='tcp://224.66.41.62:23456', type=str,
@@ -50,11 +40,7 @@ parser.add_argument('--gpu', default=None, type=int,
                     help='GPU id to use.')
 parser.add_argument('--multiprocessing-distributed', action='store_true',
                     help='Use multi-processing distributed training to launch '
-                         'N processes per node, which has N GPUs. This is the '
-                         'fastest way to use PyTorch for either single node or '
-                         'multi node data parallel training')
-
-# FKD soft label generation args
+                         'N processes per node, which has N GPUs.')
 parser.add_argument('--epochs', default=300, type=int)
 parser.add_argument('--input-size', default=224, type=int, metavar='S',
                     help='argument in RandomResizedCrop')
@@ -68,21 +54,17 @@ parser.add_argument('--use-fp16', dest='use_fp16', action='store_true',
                     help='save soft labels as `fp16`')
 parser.add_argument('--mode', default='fkd_save', type=str, metavar='N', )
 parser.add_argument('--fkd-seed', default=42, type=int, metavar='N')
-parser.add_argument('--candidate-number', default=4, type=int)
+parser.add_argument('--candidate-number', default=4, type=int,
+                    help='number of teachers taken from the default teacher list')
 parser.add_argument('--mix-type', default=None, type=str, choices=['mixup', 'cutmix', None],
                     help='mixup or cutmix or None')
 parser.add_argument('--mixup', type=float, default=0.8,
                     help='mixup alpha, mixup enabled if > 0. (default: 0.8)')
 parser.add_argument('--cutmix', type=float, default=1.0,
                     help='cutmix alpha, cutmix enabled if > 0. (default: 1.0)')
-
-
-# sharing_strategy = "file_system"
-# torch.multiprocessing.set_sharing_strategy(sharing_strategy)
-#
-#
-# def set_worker_sharing_strategy(worker_id: int) -> None:
-#     torch.multiprocessing.set_sharing_strategy(sharing_strategy)
+parser.add_argument('--new-multi-teacher', action='store_true',
+                    help='use the ResNet-18, MobileNet-V2, ShuffleNet-V2 and DenseNet-121 ensemble '
+                         '(overrides --candidate-number)')
 
 
 def main():
@@ -112,14 +94,9 @@ def main():
 
     ngpus_per_node = torch.cuda.device_count()
     if args.multiprocessing_distributed:
-        # Since we have ngpus_per_node processes per node, the total world_size
-        # needs to be adjusted accordingly
         args.world_size = ngpus_per_node * args.world_size
-        # Use torch.multiprocessing.spawn to launch distributed processes: the
-        # main_worker process function
         mp.spawn(main_worker, nprocs=ngpus_per_node, args=(ngpus_per_node, args))
     else:
-        # Simply call main_worker function
         main_worker(args.gpu, ngpus_per_node, args)
 
 
@@ -133,13 +110,13 @@ def main_worker(gpu, ngpus_per_node, args):
         if args.dist_url == "env://" and args.rank == -1:
             args.rank = int(os.environ["RANK"])
         if args.multiprocessing_distributed:
-            # For multiprocessing distributed training, rank needs to be the
-            # global rank among all the processes
             args.rank = args.rank * ngpus_per_node + gpu
         dist.init_process_group(backend=args.dist_backend, init_method=args.dist_url,
                                 world_size=args.world_size, rank=args.rank)
-    aux_teacher =   ["resnet18", "mobilenet_v2", "shufflenet_v2_x0_5", "alexnet", 
-                     "efficientnet_b0","wide_resnet50_2", "densenet121", "convnext_tiny"][:args.candidate_number]  # "densenet121
+    aux_teacher = ["resnet18", "mobilenet_v2", "shufflenet_v2_x0_5", "alexnet",
+                   "efficientnet_b0", "wide_resnet50_2", "densenet121", "convnext_tiny"][:args.candidate_number]
+    if args.new_multi_teacher:
+        aux_teacher = ["resnet18", "mobilenet_v2", "shufflenet_v2_x0_5", "densenet121"]
     print("=> using pytorch pre-trained model '{}'".format(aux_teacher))
     model_teacher = []
     for name in aux_teacher:
@@ -149,35 +126,25 @@ def main_worker(gpu, ngpus_per_node, args):
     if not torch.cuda.is_available():
         print('using CPU, this will be slow')
     elif args.distributed:
-        # For multiprocessing distributed, DistributedDataParallel constructor
-        # should always set the single device scope, otherwise,
-        # DistributedDataParallel will use all available devices.
         if args.gpu is not None:
             torch.cuda.set_device(args.gpu)
             for _model in model:
                 _model.cuda(args.gpu)
-                # When using a single GPU per process and per
-                # DistributedDataParallel, we need to divide the batch size
-                # ourselves based on the total number of GPUs we have
                 _model = torch.nn.parallel.DistributedDataParallel(_model, device_ids=[args.gpu])
             args.batch_size = int(args.batch_size / ngpus_per_node)
             args.workers = int((args.workers + ngpus_per_node - 1) / ngpus_per_node)
         else:
             for _model in model:
                 _model.cuda()
-                # DistributedDataParallel will divide and allocate batch_size to all
-                # available GPUs if device_ids are not set
                 _model = torch.nn.parallel.DistributedDataParallel(_model)
     elif args.gpu is not None:
         torch.cuda.set_device(args.gpu)
         for _model in model:
             _model = _model.cuda(args.gpu)
     else:
-        # DataParallel will divide and allocate batch_size to all available GPUs
         for _model in model:
             _model = _model.cuda(gpu)
 
-    # freeze all layers
     for _model in model:
         for name, param in _model.named_parameters():
             param.requires_grad = False
@@ -192,16 +159,17 @@ def main_worker(gpu, ngpus_per_node, args):
         mode=args.mode,
         root=args.data,
         seed=args.fkd_seed,
-        transform=ComposeWithCoords(ap_shuffle=False,transforms=[
+        transform=ComposeWithCoords(ap_shuffle=False, transforms=[
             transforms.ToTensor(),
-            ShufflePatchesWithIndex(factor=int(1/args.min_scale_crops)),
+            ShufflePatchesWithIndex(factor=int(1 / args.min_scale_crops)),
             RandomResizedCropWithCoords(size=args.input_size,
                                         scale=(args.min_scale_crops,
                                                args.max_scale_crops),
                                         interpolation=InterpolationMode.BILINEAR),
-            RandomHorizontalFlipWithRes(),            normalize,
+            RandomHorizontalFlipWithRes(),
+            normalize,
         ]))
-    
+
     generator = torch.Generator()
     generator.manual_seed(args.fkd_seed)
     sampler = torch.utils.data.RandomSampler(train_dataset, generator=generator)
@@ -211,41 +179,13 @@ def main_worker(gpu, ngpus_per_node, args):
 
     for epoch in tqdm(range(0, args.epochs)):
         dir_path = os.path.join(args.fkd_path, 'epoch_{}'.format(epoch))
-        try:
-            if not os.path.exists(dir_path):
-                os.makedirs(dir_path, exist_ok=True)
-        except OSError as e:
-            raise RuntimeError(f"Error accessing or creating directory {dir_path}: {e}")
-    
-        save(train_loader, model, dir_path, args)      
-        # exit()
-
-
-def validate(input, target):
-    def accuracy(output, target, topk=(1,)):
-        maxk = max(topk)
-        batch_size = target.size(0)
-
-        _, pred = output.topk(maxk, 1, True, True)
-        pred = pred.t()
-        correct = pred.eq(target.reshape(1, -1).expand_as(pred))
-
-        res = []
-        for k in topk:
-            correct_k = correct[:k].reshape(-1).float().sum(0)
-            res.append(correct_k.mul_(100.0 / batch_size))
-        return res
-
-    with torch.no_grad():
-        output = input
-        prec1, prec5 = accuracy(output.data, target, topk=(1, 5))
-
-    print("Verifier accuracy: ", prec1.item())
+        if not os.path.exists(dir_path):
+            os.makedirs(dir_path, exist_ok=True)
+        save(train_loader, model, dir_path, args)
 
 
 @torch.no_grad()
 def save(train_loader, model, dir_path, args):
-    """Generate soft labels and save"""
     for _model in model:
         _model.eval()
     total_acc = 0.
@@ -264,8 +204,6 @@ def save(train_loader, model, dir_path, args):
             total_output.append(output)
 
         output = torch.stack(total_output, 0)
-        # norm = torch.norm(output, dim=[1,2], keepdim=True)
-        # output = output / norm * norm.mean(0,keepdim=True)
         output = output.mean(0)
         acc = (output.argmax(1) == target.to(output.device)).float().sum() / output.shape[0]
         total_acc += acc

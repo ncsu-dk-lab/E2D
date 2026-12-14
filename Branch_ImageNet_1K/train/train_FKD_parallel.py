@@ -3,38 +3,37 @@ import sys
 import math
 import time
 import shutil
-import argparse
-import numpy as np
-import wandb
-import timm
-from copy import deepcopy
-import torch.distributed as dist
 import random
+import argparse
+from copy import deepcopy
+
+import numpy as np
+import timm
+import wandb
+import torch
+import torch.nn as nn
 import torch.nn.functional as F
-from torch.nn.parallel import DistributedDataParallel as DDP
+import torch.distributed as dist
+import torch.multiprocessing as mp
 import torchvision
 import torchvision.datasets as datasets
 import torchvision.transforms as transforms
-from torchvision.transforms import InterpolationMode
+from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.optim.lr_scheduler import LambdaLR
-import torch.multiprocessing as mp
-from prefetch_generator import BackgroundGenerator
 from torch.utils.data import DataLoader
-from utils import AverageMeter, accuracy, get_parameters
+from torchvision.transforms import InterpolationMode
+from prefetch_generator import BackgroundGenerator
 
-class DataLoaderX(DataLoader):
-    def __iter__(self):
-        return BackgroundGenerator(super().__iter__())
+from utils import AverageMeter, accuracy, get_parameters
 
 sys.path.append('../')
 from relabel.utils_fkd import ImageFolder_FKD_MIX, ComposeWithCoords, RandomResizedCropWithCoords, \
     RandomHorizontalFlipWithRes, mix_aug, ShufflePatchesWithIndex
 
-# It is imported for you to access and modify the PyTorch source code (via Ctrl+Click), more details in README.md
-from torch.utils.data._utils.fetch import _MapDatasetFetcher
 
-import torch
-import torch.nn as nn
+class DataLoaderX(DataLoader):
+    def __iter__(self):
+        return BackgroundGenerator(super().__iter__())
 
 
 def cosine_similarity(a, b, eps=1e-5):
@@ -53,6 +52,7 @@ def inter_class_relation(y_s, y_t):
 def intra_class_relation(y_s, y_t):
     return inter_class_relation(y_s.transpose(0, 1), y_t.transpose(0, 1))
 
+
 def set_seed(seed):
     if seed is not None:
         torch.manual_seed(seed)
@@ -62,12 +62,11 @@ def set_seed(seed):
         random.seed(seed)
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
-        torch.use_deterministic_algorithms(True) 
+        torch.use_deterministic_algorithms(True)
         print(f"Set seed {seed} for training.")
 
-class DISTLoss(nn.Module):
-    """Distilling the Knowledge in a Neural Network"""
 
+class DISTLoss(nn.Module):
     def __init__(self, beta=2, gamma=2, tem=4):
         super(DISTLoss, self).__init__()
         self.beta = beta
@@ -83,30 +82,26 @@ class DISTLoss(nn.Module):
 
         return loss_kd
 
+
 class EMAMODEL(object):
-    def __init__(self,model):
+    def __init__(self, model):
         self.ema_model = deepcopy(model)
         for parameter in self.ema_model.parameters():
             parameter.requires_grad_(False)
         self.ema_model.eval()
 
     @torch.no_grad()
-    def ema_step(self,decay_rate=0.999,model=None):
-        for param,ema_param in zip(model.parameters(),self.ema_model.parameters()):
+    def ema_step(self, decay_rate=0.999, model=None):
+        for param, ema_param in zip(model.parameters(), self.ema_model.parameters()):
             ema_param.data.mul_(decay_rate).add_(param.data, alpha=1. - decay_rate)
-    
+
     @torch.no_grad()
-    def ema_swap(self,model=None):
-        # print('Begin swap',list(self.ema_model.parameters())[0].data[0,0],list(model.parameters())[0].data[0,0])
-        for param,ema_param in zip(self.ema_model.parameters(),model.parameters()):
+    def ema_swap(self, model=None):
+        for param, ema_param in zip(self.ema_model.parameters(), model.parameters()):
             tmp = param.data.detach()
             param.data = ema_param.detach()
             ema_param.data = tmp
-        # print('After swap',list(self.ema_model.parameters())[0].data[0,0],list(model.parameters())[0].data[0,0])
-    
-    @torch.no_grad()
-    def __call__(self, pre_z_t,t):
-        return self.ema_model.module(pre_z_t,t)
+
 
 class ALRS():
     def __init__(self, optimizer, decay_rate=0.95):
@@ -117,13 +112,14 @@ class ALRS():
     def step(self, now_loss):
         delta = abs(self.prev_loss - now_loss)
         if delta / now_loss < 0.02 and delta < 0.02:
-                self.optimizer.param_groups[0]["lr"] *= self.decay_rate
+            self.optimizer.param_groups[0]["lr"] *= self.decay_rate
         self.p_lr = p_lr = self.optimizer.param_groups[0]["lr"]
         self.prev_loss = now_loss
         print(f"call auto learning rate scheduler, the learning rate is set as {p_lr}, the current loss is {now_loss}")
 
     def get_last_lr(self):
         return [self.p_lr]
+
 
 def get_args():
     parser = argparse.ArgumentParser("FKD Training on ImageNet-1K")
@@ -157,25 +153,21 @@ def get_args():
     parser.add_argument('--sgd', default=False,
                         action='store_true', help='sgd optimizer')
     parser.add_argument('-lr', '--learning-rate', type=float,
-                        default=1.024, help='sgd init learning rate')  # checked
+                        default=1.024, help='sgd init learning rate')
     parser.add_argument('--momentum', type=float,
-                        default=0.875, help='sgd momentum')  # checked
+                        default=0.875, help='sgd momentum')
     parser.add_argument('--weight-decay', type=float,
-                        default=3e-5, help='sgd weight decay')  # checked
+                        default=3e-5, help='sgd weight decay')
     parser.add_argument('--adamw-lr', type=float,
                         default=0.001, help='adamw learning rate')
     parser.add_argument('--adamw-weight-decay', type=float,
                         default=0.01, help='adamw weight decay')
     parser.add_argument('--ce-weight', type=float,
-                        default=0.1, help='the weight og cross-entropy loss')
+                        default=0.1, help='the weight of cross-entropy loss')
     parser.add_argument('--gpu-id', type=str,
                         default="0,1", help='the id of gpu used')
     parser.add_argument('--model', type=str,
                         default='resnet18', help='student model name')
-    parser.add_argument('--shuffle-patch', default=False, action='store_true',
-                    help='if use shuffle-patch')
-    parser.add_argument('--keep-topk', type=int, default=1000,
-                        help='keep topk logits for kd loss')
     parser.add_argument('-T', '--temperature', type=float,
                         default=3.0, help='temperature for distillation loss')
     parser.add_argument('--fkd-path', type=str,
@@ -197,6 +189,7 @@ def get_args():
     args.mode = 'fkd_load'
     print(args)
     return args
+
 
 def main():
     args = get_args()
@@ -222,9 +215,8 @@ def main_worker(gpu, ngpus_per_node, args):
 
     assert os.path.exists(args.train_dir)
     if not os.path.exists(args.output_dir):
-        os.makedirs(args.output_dir,exist_ok=True)
+        os.makedirs(args.output_dir, exist_ok=True)
 
-    # Data loading
     normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406],
                                      std=[0.229, 0.224, 0.225])
     train_dataset = ImageFolder_FKD_MIX(
@@ -234,7 +226,7 @@ def main_worker(gpu, ngpus_per_node, args):
         args_epoch=args.epochs,
         args_bs=args.batch_size,
         root=args.train_dir,
-        transform=ComposeWithCoords(ap_shuffle=True,transforms=[
+        transform=ComposeWithCoords(ap_shuffle=True, transforms=[
             transforms.ToTensor(),
             ShufflePatchesWithIndex(factor=2),
             RandomResizedCropWithCoords(size=224,
@@ -244,13 +236,9 @@ def main_worker(gpu, ngpus_per_node, args):
             normalize,
         ]))
 
-    generator = torch.Generator()
-    generator.manual_seed(args.fkd_seed)
-    grad_scaler = torch.cuda.amp.GradScaler()
     train_loader = DataLoaderX(
         train_dataset, batch_size=args.batch_size, shuffle=False, num_workers=args.workers, pin_memory=True)
 
-    # load validation data
     val_loader = DataLoaderX(
         datasets.ImageFolder(args.val_dir, transforms.Compose([
             transforms.Resize(256),
@@ -262,7 +250,6 @@ def main_worker(gpu, ngpus_per_node, args):
         num_workers=args.workers, pin_memory=True)
     print('load data successfully')
 
-    # load student model
     print("=> loading student model '{}'".format(args.model))
     if args.model in torchvision.models.__dict__:
         model = torchvision.models.__dict__[args.model](pretrained=False)
@@ -295,12 +282,12 @@ def main_worker(gpu, ngpus_per_node, args):
                                      1. + math.cos(math.pi * 5 / (6 * args.st))) * (6*args.epochs-6*step)/(6*args.epochs),
                              last_epoch=-1)
     elif args.ls_type == "alrs":
-        scheduler = ALRS(optimizer,decay_rate=args.alrs_dr)
+        scheduler = ALRS(optimizer, decay_rate=args.alrs_dr)
     else:
         scheduler = LambdaLR(optimizer,
                              lambda step: (1.0 - step / (args.st*args.epochs)) if step <= (args.st*args.epochs) else 0, last_epoch=-1)
 
-    args.best_acc1 = 0 # 31.4% -> 34.4% (background)
+    args.best_acc1 = 0
     args.optimizer = optimizer
     args.scheduler = scheduler
     args.train_loader = train_loader
@@ -312,7 +299,7 @@ def main_worker(gpu, ngpus_per_node, args):
         global wandb_metrics
         wandb_metrics = {}
 
-        now_loss = train(model, args, epoch, gpu, ngpus_per_node, scaler=grad_scaler, ema_model=ema_model)
+        now_loss = train(model, args, epoch, gpu, ngpus_per_node, ema_model=ema_model)
 
         if epoch % 30 == 0 or epoch == args.epochs - 1:
             ema_model.ema_swap(model)
@@ -328,7 +315,6 @@ def main_worker(gpu, ngpus_per_node, args):
         else:
             scheduler.step()
 
-        # remember best acc@1 and save checkpoint
         is_best = top1 > args.best_acc1
         args.best_acc1 = max(top1, args.best_acc1)
         save_checkpoint({
@@ -341,13 +327,7 @@ def main_worker(gpu, ngpus_per_node, args):
     wandb.finish()
 
 
-def adjust_bn_momentum(model, iters):
-    for m in model.modules():
-        if isinstance(m, nn.BatchNorm2d):
-            m.momentum = 1 / iters
-
-
-def train(model, args, epoch=None, gpu=0, ngpus_per_node=1, scaler=None, ema_model=None):
+def train(model, args, epoch=None, gpu=0, ngpus_per_node=1, ema_model=None):
     objs = AverageMeter()
     top1 = AverageMeter()
     top5 = AverageMeter()
@@ -365,7 +345,7 @@ def train(model, args, epoch=None, gpu=0, ngpus_per_node=1, scaler=None, ema_mod
 
         images = images.cuda()
         target = target.cuda()
-        soft_label = soft_label.cuda().float()  # convert to float32
+        soft_label = soft_label.cuda().float()
         right = torch.all((mix_bbox[0].float() - mix_bbox[0].float().mean() + 1).bool()) \
                 & torch.all((mix_bbox[1].float() - mix_bbox[1].float().mean() + 1).bool()) \
                 & torch.all((mix_bbox[2].float() - mix_bbox[2].float().mean() + 1).bool()) \
@@ -379,7 +359,6 @@ def train(model, args, epoch=None, gpu=0, ngpus_per_node=1, scaler=None, ema_mod
         assert args.batch_size % (args.gradient_accumulation_steps * ngpus_per_node) == 0
         small_bs = args.batch_size // (args.gradient_accumulation_steps * ngpus_per_node)
 
-        # images.shape[0] is not equal to args.batch_size in the last batch, usually
         if batch_idx == len(args.train_loader) - 1:
             accum_step = math.ceil(images.shape[0] / small_bs / ngpus_per_node)
         else:
@@ -413,17 +392,15 @@ def train(model, args, epoch=None, gpu=0, ngpus_per_node=1, scaler=None, ema_mod
                 loss = F.mse_loss(output, partial_soft_label) + F.cross_entropy(output, partial_target) * args.ce_weight
             else:
                 raise NotImplementedError
-            # loss = loss * args.temperature * args.temperature
             loss = loss / args.gradient_accumulation_steps
             loss.backward()
-            # scaler.scale(loss).backward()
             n = partial_images.size(0)
             objs.update(loss.item(), n)
             top1.update(prec1.item(), n)
             top5.update(prec5.item(), n)
         optimizer.step()
         if ema_model is not None:
-            ema_model.ema_step(decay_rate=args.ema_dr,model=model)
+            ema_model.ema_step(decay_rate=args.ema_dr, model=model)
 
     metrics = {
         "train/loss": objs.avg,
@@ -438,7 +415,6 @@ def train(model, args, epoch=None, gpu=0, ngpus_per_node=1, scaler=None, ema_mod
                 'Top-5 err = {:.6f},\t'.format(100 - top5.avg) + \
                 'train_time = {:.6f}'.format((time.time() - t1))
     print(printInfo)
-    t1 = time.time()
     return objs.avg
 
 

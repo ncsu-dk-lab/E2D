@@ -1,9 +1,9 @@
 import os
-import torch,random
-import torch.distributed
+
+import numpy as np
+import torch
 import torchvision
 from torchvision.transforms import functional as t_F
-import numpy as np
 
 
 class RandomResizedCropWithCoords(torchvision.transforms.RandomResizedCrop):
@@ -29,6 +29,7 @@ class RandomResizedCropWithCoords(torchvision.transforms.RandomResizedCrop):
             w = round(coords[3].item() * img.shape[1])
         return t_F.resized_crop(img, i, j, h, w, self.size,
                                 self.interpolation,antialias=True), coords
+
 
 class ShufflePatchesWithIndex(torch.nn.Module):
     def shuffle_weight(self, img, factor,indices=None):
@@ -72,6 +73,7 @@ class ShufflePatchesWithIndex(torch.nn.Module):
             img = img.permute(0, 2, 1)
             return img, indices
 
+
 class ComposeWithCoords(torchvision.transforms.Compose):
     def __init__(self, ap_shuffle=True,**kwargs):
         super(ComposeWithCoords, self).__init__(**kwargs)
@@ -96,27 +98,12 @@ class ComposeWithCoords(torchvision.transforms.Compose):
 
 
 class RandomHorizontalFlipWithRes(torch.nn.Module):
-    """Horizontally flip the given image randomly with a given probability.
-    If the image is torch Tensor, it is expected
-    to have [..., H, W] shape, where ... means an arbitrary number of leading
-    dimensions
-
-    Args:
-        p (float): probability of the image being flipped. Default value is 0.5
-    """
 
     def __init__(self, p=0.5):
         super().__init__()
         self.p = p
 
     def forward(self, img, status):
-        """
-        Args:
-            img (PIL Image or Tensor): Image to be flipped.
-
-        Returns:
-            PIL Image or Tensor: Randomly flipped image.
-        """
 
         if status is not None:
             if status == True:
@@ -136,7 +123,6 @@ class RandomHorizontalFlipWithRes(torch.nn.Module):
 
 def get_FKD_info(fkd_path):
     def custom_sort_key(s):
-        # Extract numeric part from the string using regular expression
         numeric_part = int(s.split('_')[1].split('.tar')[0])
         return numeric_part
 
@@ -163,8 +149,8 @@ class ImageFolder_FKD_MIX(torchvision.datasets.ImageFolder):
         self.fkd_path = fkd_path
         self.mode = mode
         super(ImageFolder_FKD_MIX, self).__init__(**kwargs)
-        self.batch_config = None  # [list(coords), list(flip_status)]
-        self.batch_config_idx = 0  # index of processing image in this batch
+        self.batch_config = None
+        self.batch_config_idx = 0
         self.config_list = None
         if self.mode == 'fkd_load':
             max_epoch, batch_size, num_img = get_FKD_info(self.fkd_path)
@@ -238,20 +224,6 @@ class ImageFolder_FKD_MIX(torchvision.datasets.ImageFolder):
         self.epoch = epoch
         self.load_epoch_config()
 
-    
-class ImageFolder_FKD_MIX_CL(ImageFolder_FKD_MIX):
-    def __init__(self,class_number=1000,*args,**kwargs):
-        super(ImageFolder_FKD_MIX_CL, self).__init__(*args,**kwargs)
-        self.class_number=class_number
-        self.label2img = [[] for _ in range(len(self.classes))]
-        for k, v in self.samples:
-            self.label2img[v].append(k)
-        new_samples = []
-        for i in range(class_number):
-            for j in self.label2img[i]:
-                new_samples.append((j,i))
-        self.samples = new_samples
-        self.imgs = self.samples
 
 def rand_bbox(size, lam):
     W = size[2]
@@ -260,7 +232,6 @@ def rand_bbox(size, lam):
     cut_w = int(W * cut_rat)
     cut_h = int(H * cut_rat)
 
-    # uniform
     cx = np.random.randint(W)
     cy = np.random.randint(H)
 
@@ -311,20 +282,3 @@ def mix_aug(images, args, rand_index=None, lam=None, bbox=None):
         return cutmix(images, args, rand_index, lam, bbox)
     else:
         return images, None, None, None
-
-
-def get_img2batch_idx_list(num_img=50000, batch_size=1024, seed=42, epochs=300):
-    train_dataset = torch.utils.data.TensorDataset(torch.arange(num_img))
-    generator = torch.Generator()
-    generator.manual_seed(seed)
-    sampler = torch.utils.data.RandomSampler(train_dataset, generator=generator)
-    batch_sampler = torch.utils.data.BatchSampler(sampler, batch_size=batch_size, drop_last=False)
-
-    img2batch_idx_list = []
-    for epoch in range(epochs):
-        img2batch_idx = {}
-        for batch_idx, img_indices in enumerate(batch_sampler):
-            for img_indice in img_indices:
-                img2batch_idx[img_indice] = batch_idx
-        img2batch_idx_list.append(img2batch_idx)
-    return img2batch_idx_list

@@ -6,15 +6,6 @@ from torchvision.datasets.folder import (ImageFolder, find_classes,
 
 
 class ImageFolderIPC(ImageFolder):
-    """
-    A generic Imagenet Folder data loader which can load images from each class folder with a given image number.
-
-    Args:
-        root (string): Root directory path.
-        transform (callable, optional): A function/transform that takes in an PIL image.
-        image_number (int, optional): The number of images to load from each class folder. (IPC=Image Per Class)
-
-    """
     def __init__(
         self,
         root: str,
@@ -25,7 +16,7 @@ class ImageFolderIPC(ImageFolder):
         super().__init__(root, transform)
 
         fnames = os.listdir(os.path.join(root, os.listdir(root)[0]))
-        #print(f"=> Load data: total images = {len(fnames)}, choose images = {image_number}")
+        print(f"=> Load data: total images = {len(fnames)}, choose images = {image_number}")
 
     @staticmethod
     def make_dataset(
@@ -35,36 +26,9 @@ class ImageFolderIPC(ImageFolder):
         is_valid_file: Optional[Callable[[str], bool]] = None,
         allow_empty: bool = False,
     ) -> List[Tuple[str, int]]:
-        """Generates a list of samples of a form (path_to_sample, class).
-
-        This can be overridden to e.g. read files from a compressed zip file instead of from the disk.
-
-        Args:
-            directory (str): root dataset directory, corresponding to ``self.root``.
-            class_to_idx (Dict[str, int]): Dictionary mapping class name to class index.
-            extensions (optional): A list of allowed extensions.
-                Either extensions or is_valid_file should be passed. Defaults to None.
-            is_valid_file (optional): A function that takes path of a file
-                and checks if the file is a valid file
-                (used to check of corrupt files) both extensions and
-                is_valid_file should not be passed. Defaults to None.
-
-        Raises:
-            ValueError: In case ``class_to_idx`` is empty.
-            ValueError: In case ``extensions`` and ``is_valid_file`` are None or both are not None.
-            FileNotFoundError: In case no valid file was found for any class.
-
-        Returns:
-            List[Tuple[str, int]]: samples of a form (path_to_sample, class)
-
-        NOTE: Modified from torchvision.datasets.folder.ImageFolder.make_dataset() to allow for a custom number of images to be loaded
-        """
         if class_to_idx is None:
-            # prevent potential bug since make_dataset() would use the class_to_idx logic of the
-            # find_classes() function, instead of using that of the find_classes() method, which
-            # is potentially overridden and thus could have a different logic.
             raise ValueError("The class_to_idx parameter cannot be None.")
-        return make_dataset(directory, class_to_idx, extensions=extensions, is_valid_file=is_valid_file, image_number=ImageFolderIPC.image_number)  # Modified to allow for a custom number of images to be loaded
+        return make_dataset(directory, class_to_idx, extensions=extensions, is_valid_file=is_valid_file, image_number=ImageFolderIPC.image_number)
 
 
 def make_dataset(
@@ -75,15 +39,6 @@ def make_dataset(
     image_number: int = None,
     allow_empty: bool = False,
 ) -> List[Tuple[str, int]]:
-    """Generates a list of samples of a form (path_to_sample, class).
-
-    See :class:`DatasetFolder` for details.
-
-    Note: The class_to_idx parameter is here optional and will use the logic of the ``find_classes`` function
-    by default.
-
-    NOTE: Modified from torchvision.datasets.folder.make_dataset() to allow for a custom number of images to be loaded
-    """
     directory = os.path.expanduser(directory)
 
     if class_to_idx is None:
@@ -99,7 +54,7 @@ def make_dataset(
     if extensions is not None:
 
         def is_valid_file(x: str) -> bool:
-            return has_file_allowed_extension(x, extensions)  # type: ignore[arg-type]
+            return has_file_allowed_extension(x, extensions)
 
     is_valid_file = cast(Callable[[str], bool], is_valid_file)
 
@@ -111,7 +66,7 @@ def make_dataset(
         if not os.path.isdir(target_dir):
             continue
         for root, _, fnames in sorted(os.walk(target_dir, followlinks=True)):
-            for fname in sorted(fnames)[:image_number]:  # Modified to allow for a custom number of images to be loaded, select the first image_number images
+            for fname in sorted(fnames)[:image_number]:
                 path = os.path.join(root, fname)
                 if is_valid_file(path):
                     item = path, class_index
@@ -128,10 +83,3 @@ def make_dataset(
         raise FileNotFoundError(msg)
 
     return instances
-
-
-if __name__ == '__main__':
-    set = ImageFolderIPC(root='/path/to/imagenet/val', image_number=20)
-
-    print(len(set.samples)) # 20000
-    print(len(set.classes)) # 1000
